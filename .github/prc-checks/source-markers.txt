@@ -2,7 +2,7 @@
 # The nightly upstream-sync workflow reads this file. To add or change a marker, edit THIS file, not the workflow:
 # editing the workflow file itself makes GitHub hold the next run for manual approval.
 # Lines starting with # are ignored. Never leave this file empty: the workflow refuses to push if it is.
-src/components/DonateButton.jsx	https://square.link/u/H9HA3PjU	Square donate link
+src/components/DonateButton.jsx	https://square.link/u/0PI4YVrp	Square donate link
 src/components/DonateButton.jsx	XSXCMP8NMGL5G	PRC PayPal donate link
 src/components/DonateButton.jsx	Support the Patriot Radio Club	Support window title
 index.html	https://openhamclock.patriotradio.club/	canonical / SEO tags
