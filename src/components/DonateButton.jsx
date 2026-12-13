@@ -4,7 +4,7 @@
  */
 import React, { useState, useEffect, useCallback } from 'react';
 
-const SQUARE_URL = 'https://square.link/u/H9HA3PjU';
+const SQUARE_URL = 'https://square.link/u/0PI4YVrp';
 const PAYPAL_URL = 'https://www.paypal.com/donate/?hosted_button_id=XSXCMP8NMGL5G';
 const STORE_URL = 'https://radioclub.store/';
 
