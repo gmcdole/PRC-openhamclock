@@ -1,15 +1,302 @@
 /**
- * Christmas easter egg: a procedural Santa, sleigh and nine reindeer for the
- * 3D globe. Same conventions as the Enterprise in satelliteModels.js — nose
- * (Rudolph) along +Z, up along +Y, overall length ~1 so the caller's
- * constant-screen-size scaling works unchanged. Cached template, cloned
- * into the scene. Materials carry a little emissive so the team reads on
- * the night side of the planet, which is where Santa spends Christmas Eve.
+ * Christmas easter egg: Santa, the sleigh and nine reindeer for the 3D globe.
+ *
+ * The globe prefers the owner's textured GLB (public/models/santa-nine.glb).
+ * Rudolph faces +X in that file; prepareSantaTemplate rotates the team so the
+ * nose sits along +Z, matching the Enterprise / procedural convention (up +Y,
+ * overall length ~1). A procedural stand-in remains as a fallback if the GLB
+ * cannot be fetched or decoded, so a missing model never takes the globe down.
+ *
+ * The GLB is meshopt-compressed with WebP textures. Loaders already used for
+ * the ISS (GLTFLoader + MeshoptDecoder) decode it. Named nodes, including
+ * Rudolph's red nose, are preserved.
  */
 
 import * as THREE from 'three';
 
+export const SANTA_MODEL_URL = '/models/santa-nine.glb';
+/** Lights for the PBR sleigh live on this layer so they do not wash the satellites. */
+export const SANTA_LIGHT_LAYER = 1;
+/**
+ * Sideways scale for the paired reindeer and harness. The authored GLB leaves
+ * a wide hole between each pair when the globe is seen from above, so the
+ * columns are drawn in until the inner edges nearly meet.
+ */
+export const SANTA_TEAM_SPREAD = 0.4;
+/** Keep the lowest runner, hoof and antler outside the globe. */
+export const SANTA_GLOBE_CLEARANCE = 0.028;
+/**
+ * Longest the team may be in globe radii. Screen-constant sizing otherwise
+ * grows without bound as the camera pulls back, and the team swallows the
+ * continents and sinks through the limb.
+ */
+export const SANTA_MAX_WORLD_LENGTH = 0.36;
+const SANTA_PAIR_REINDEER = ['Donner', 'Blitzen', 'Cupid', 'Comet', 'Vixen', 'Prancer', 'Dancer', 'Dasher'];
+
+const _santaFwd = new THREE.Vector3();
+const _santaRadial = new THREE.Vector3();
+const _santaRight = new THREE.Vector3();
+const _santaUp = new THREE.Vector3();
+const _santaBasis = new THREE.Matrix4();
+const _santaVertex = new THREE.Vector3();
+const _santaCam = new THREE.Vector3();
+const _santaNdc = new THREE.Vector3();
+const _santaInv = new THREE.Matrix4();
+
+function setSantaBasis(target, right, up, forward) {
+  _santaBasis.makeBasis(right, up, forward);
+  target.quaternion.setFromRotationMatrix(_santaBasis);
+  return target;
+}
+
+/**
+ * Surface-upright fallback: nose along the track, model up along the
+ * surface normal. Used when no camera is available.
+ */
+function orientSantaUprightOnSurface(target, forward, radialUp) {
+  _santaRadial.copy(radialUp);
+  if (_santaRadial.lengthSq() < 1e-12) _santaRadial.set(0, 1, 0);
+  _santaRadial.normalize();
+
+  _santaFwd.copy(forward);
+  if (_santaFwd.lengthSq() < 1e-12) _santaFwd.set(0, 0, 1);
+  _santaFwd.addScaledVector(_santaRadial, -_santaFwd.dot(_santaRadial));
+  if (_santaFwd.lengthSq() < 1e-12) {
+    _santaFwd.set(0, 0, 1).addScaledVector(_santaRadial, -_santaRadial.z);
+  }
+  if (_santaFwd.lengthSq() < 1e-12) _santaFwd.set(1, 0, 0);
+  _santaFwd.normalize();
+
+  _santaRight.crossVectors(_santaRadial, _santaFwd);
+  if (_santaRight.lengthSq() < 1e-8) _santaRight.set(1, 0, 0);
+  _santaRight.normalize();
+  _santaUp.crossVectors(_santaFwd, _santaRight).normalize();
+  return setSantaBasis(target, _santaRight, _santaUp, _santaFwd);
+}
+
+/**
+ * Top view on the globe: nose along the flight path, model up along the
+ * surface normal. Looking down at the globe shows the tops of the sleigh
+ * and the reindeer. The team stays aligned with the track as the globe
+ * turns, so it reads as flying above the surface.
+ */
+export function orientSantaOnGlobe(target, _position, forward, radialUp) {
+  if (!target || !forward || !radialUp) return target;
+  return orientSantaUprightOnSurface(target, forward, radialUp);
+}
+
+/**
+ * Sleigh-local vertices, cached on the team. Scale, heading and lift change
+ * every frame; the mesh itself does not, so clearance checks reuse this list.
+ */
+function santaLocalPoints(target) {
+  const cached = target.userData?.santaLocalPoints;
+  if (cached) return cached;
+  target.updateMatrixWorld(true);
+  _santaInv.copy(target.matrixWorld).invert();
+  const pts = [];
+  target.traverse((obj) => {
+    if ((!obj.isMesh && !obj.isLine) || !obj.geometry?.attributes?.position) return;
+    const pos = obj.geometry.attributes.position;
+    for (let i = 0; i < pos.count; i++) {
+      _santaVertex.fromBufferAttribute(pos, i).applyMatrix4(obj.matrixWorld).applyMatrix4(_santaInv);
+      pts.push(_santaVertex.x, _santaVertex.y, _santaVertex.z);
+    }
+  });
+  const arr = new Float32Array(pts);
+  if (target.userData) target.userData.santaLocalPoints = arr;
+  return arr;
+}
+
+function forEachSantaVertex(target, visit) {
+  target.updateMatrixWorld(true);
+  const pts = santaLocalPoints(target);
+  const e = target.matrixWorld.elements;
+  for (let i = 0; i < pts.length; i += 3) {
+    const x = pts[i];
+    const y = pts[i + 1];
+    const z = pts[i + 2];
+    _santaVertex.set(
+      e[0] * x + e[4] * y + e[8] * z + e[12],
+      e[1] * x + e[5] * y + e[9] * z + e[13],
+      e[2] * x + e[6] * y + e[10] * z + e[14],
+    );
+    if (visit(_santaVertex) === false) return;
+  }
+}
+
+/**
+ * Smallest distance from the globe centre to any sleigh-team vertex.
+ * Lights and empty groups are ignored.
+ */
+export function santaMinGlobeRadius(target) {
+  if (!target) return Infinity;
+  let minR = Infinity;
+  forEachSantaVertex(target, (point) => {
+    const r = point.length();
+    if (r < minR) minR = r;
+  });
+  return minR;
+}
+
+/**
+ * True when the globe sits between the camera and `point`.
+ * A vertex can be outside the sphere and still disappear behind the limb.
+ */
+export function santaPointHiddenByGlobe(point, cameraPosition, earthRadius = 1) {
+  if (!point || !cameraPosition) return false;
+  const dx = point.x - cameraPosition.x;
+  const dy = point.y - cameraPosition.y;
+  const dz = point.z - cameraPosition.z;
+  const a = dx * dx + dy * dy + dz * dz;
+  if (a < 1e-12) return false;
+  const b = 2 * (cameraPosition.x * dx + cameraPosition.y * dy + cameraPosition.z * dz);
+  const c =
+    cameraPosition.x * cameraPosition.x +
+    cameraPosition.y * cameraPosition.y +
+    cameraPosition.z * cameraPosition.z -
+    earthRadius * earthRadius;
+  const disc = b * b - 4 * a * c;
+  if (disc < 0) return false;
+  const span = Math.sqrt(disc);
+  const t0 = (-b - span) / (2 * a);
+  const t1 = (-b + span) / (2 * a);
+  return (t0 > 1e-4 && t0 < 1 - 1e-4) || (t1 > 1e-4 && t1 < 1 - 1e-4);
+}
+
+/**
+ * How many sleigh-team vertices the globe currently hides from this camera.
+ * Stops at the first hidden vertex: callers only need clear versus blocked.
+ */
+export function santaHiddenVertexCount(target, cameraPosition, earthRadius = 1) {
+  if (!target || !cameraPosition) return 0;
+  let hidden = 0;
+  forEachSantaVertex(target, (point) => {
+    if (!santaPointHiddenByGlobe(point, cameraPosition, earthRadius)) return;
+    hidden += 1;
+    return false;
+  });
+  return hidden;
+}
+
+/**
+ * Push the team outward along the local vertical until every vertex sits
+ * outside the globe and, when a camera is given, until the globe no longer
+ * hides any of the team. A team on the far side stays hidden.
+ */
+export function liftSantaClearOfGlobe(
+  target,
+  radialUp,
+  earthRadius = 1,
+  clearance = SANTA_GLOBE_CLEARANCE,
+  camera = null,
+) {
+  if (!target || !radialUp) return target;
+  _santaRadial.copy(radialUp);
+  if (_santaRadial.lengthSq() < 1e-12) return target;
+  _santaRadial.normalize();
+  const need = earthRadius + clearance;
+  for (let i = 0; i < 3; i++) {
+    const minR = santaMinGlobeRadius(target);
+    if (!(minR < need)) break;
+    target.position.addScaledVector(_santaRadial, need - minR + 1e-4);
+  }
+  if (!camera) return target;
+
+  camera.getWorldPosition(_santaCam);
+  const camLen = _santaCam.length();
+  if (camLen < 1e-6) return target;
+  // Well behind the globe: leave the team occluded instead of pulling it around the limb.
+  const facing = (_santaCam.x * _santaRadial.x + _santaCam.y * _santaRadial.y + _santaCam.z * _santaRadial.z) / camLen;
+  if (facing < -0.34) return target;
+
+  const hideRadius = earthRadius + 0.008;
+  for (let i = 0; i < 36; i++) {
+    if (santaHiddenVertexCount(target, _santaCam, hideRadius) === 0) break;
+    target.position.addScaledVector(_santaRadial, 0.012);
+  }
+  return target;
+}
+
+/** Fraction of sleigh-team vertices that fall outside the camera frame. */
+export function santaOffscreenFraction(target, camera, margin = 0.98) {
+  if (!target || !camera) return 0;
+  camera.updateMatrixWorld(true);
+  let total = 0;
+  let off = 0;
+  forEachSantaVertex(target, (point) => {
+    total += 1;
+    _santaNdc.copy(point).project(camera);
+    if (_santaNdc.z > 1 || Math.abs(_santaNdc.x) > margin || Math.abs(_santaNdc.y) > margin) off += 1;
+  });
+  return total ? off / total : 0;
+}
+
+/**
+ * Lift the team clear of the globe, then shrink it if that lift would push a
+ * near-side team out of the camera frame. Close limb views otherwise lose the
+ * reindeer off the edge of the globe.
+ */
+export function keepSantaClearAndVisible(
+  target,
+  basePosition,
+  radialUp,
+  camera,
+  earthRadius = 1,
+  clearance = SANTA_GLOBE_CLEARANCE,
+) {
+  if (!target || !basePosition || !radialUp) return target;
+  const startScale = target.scale.x || 1;
+  target.position.copy(basePosition);
+  liftSantaClearOfGlobe(target, radialUp, earthRadius, clearance, camera);
+  if (!camera) return target;
+
+  camera.updateMatrixWorld(true);
+  camera.getWorldPosition(_santaCam);
+  const camLen = _santaCam.length();
+  if (camLen < 1e-6) return target;
+  _santaRadial.copy(radialUp).normalize();
+  const facing = (_santaCam.x * _santaRadial.x + _santaCam.y * _santaRadial.y + _santaCam.z * _santaRadial.z) / camLen;
+  if (facing < -0.34) return target;
+
+  _santaNdc.copy(basePosition).project(camera);
+  const baseNearView = _santaNdc.z < 1 && Math.abs(_santaNdc.x) < 1.2 && Math.abs(_santaNdc.y) < 1.2;
+  if (!baseNearView) return target;
+
+  const hideRadius = earthRadius + 0.008;
+  let bestScale = target.scale.x;
+  let bestOffscreen = santaOffscreenFraction(target, camera);
+  const lifted = target.position.clone();
+  if (santaHiddenVertexCount(target, _santaCam, hideRadius) === 0 && bestOffscreen <= 0.02) return target;
+
+  for (let i = 0; i < 12; i++) {
+    if (target.scale.x <= Math.max(0.08, startScale * 0.22)) break;
+    target.scale.multiplyScalar(0.82);
+    target.position.copy(basePosition);
+    liftSantaClearOfGlobe(target, radialUp, earthRadius, clearance, camera);
+    const hidden = santaHiddenVertexCount(target, _santaCam, hideRadius);
+    const offscreen = santaOffscreenFraction(target, camera);
+    if (hidden === 0 && offscreen < bestOffscreen) {
+      bestOffscreen = offscreen;
+      bestScale = target.scale.x;
+      lifted.copy(target.position);
+    }
+    if (hidden === 0 && offscreen <= 0.02) return target;
+  }
+
+  // Shrinking only helps when it brings more of the team back into the frame.
+  target.scale.setScalar(bestScale);
+  target.position.copy(bestOffscreen < 1 ? lifted : basePosition);
+  if (bestOffscreen >= 1) {
+    target.scale.setScalar(startScale);
+    target.position.copy(basePosition);
+  }
+  liftSantaClearOfGlobe(target, radialUp, earthRadius, clearance, camera);
+  return target;
+}
+
 let santa = null;
+let santaGlbPromise = null;
 
 export function getSantaTemplate() {
   if (santa) return santa;
@@ -170,4 +457,168 @@ export function getSantaTemplate() {
 
   santa = g;
   return santa;
+}
+
+function enableSantaLightLayer(obj) {
+  obj.layers.enable(SANTA_LIGHT_LAYER);
+}
+
+/**
+ * Orient, centre and light a loaded sleigh-team graph so Globe3D can treat it
+ * like the procedural template: nose +Z, up +Y, longest side ≈ 1.
+ */
+/**
+ * Scale the paired reindeer and the harness sideways. File convention
+ * before the globe rotation: sideways is Z. The default spread pulls each
+ * pair together so a top view reads as one team, with the bodies still apart.
+ */
+function findSantaNode(root, needle) {
+  const want = String(needle)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '');
+  let found = null;
+  root.traverse((obj) => {
+    if (found || !obj.name) return;
+    const have = obj.name.toLowerCase().replace(/[^a-z0-9]+/g, '');
+    if (have === want || have.startsWith(want)) found = obj;
+  });
+  return found;
+}
+
+export function compactSantaTeam(root, spread = SANTA_TEAM_SPREAD) {
+  if (!root || !Number.isFinite(spread) || spread <= 0) return root;
+  for (const name of SANTA_PAIR_REINDEER) {
+    const deer = findSantaNode(root, name);
+    if (deer) deer.position.z *= spread;
+  }
+  const harness = findSantaNode(root, 'Harness');
+  if (harness) harness.scale.z *= spread;
+  root.updateMatrixWorld(true);
+  return root;
+}
+
+export function prepareSantaTemplate(root) {
+  if (!root) return null;
+
+  compactSantaTeam(root);
+
+  const oriented = new THREE.Group();
+  oriented.name = 'santa-nine-oriented';
+  // File convention: Rudolph at +X, Y up. Globe convention: nose along +Z.
+  root.rotation.y = -Math.PI / 2;
+  oriented.add(root);
+  oriented.updateMatrixWorld(true);
+
+  const box = new THREE.Box3().setFromObject(oriented);
+  const size = new THREE.Vector3();
+  const center = new THREE.Vector3();
+  box.getSize(size);
+  box.getCenter(center);
+  const maxDim = Math.max(size.x, size.y, size.z) || 1;
+  oriented.position.sub(center);
+  oriented.scale.setScalar(1 / maxDim);
+
+  const template = new THREE.Group();
+  template.name = 'santa-nine';
+  template.add(oriented);
+
+  template.traverse((child) => {
+    enableSantaLightLayer(child);
+    if (child.isMesh) {
+      child.castShadow = false;
+      child.receiveShadow = false;
+      child.frustumCulled = false;
+      const mats = Array.isArray(child.material) ? child.material : [child.material];
+      for (const mat of mats) {
+        if (!mat) continue;
+        if (mat.map) mat.map.colorSpace = THREE.SRGBColorSpace;
+        if (mat.emissiveMap) mat.emissiveMap.colorSpace = THREE.SRGBColorSpace;
+        mat.needsUpdate = true;
+      }
+    }
+  });
+  enableSantaLightLayer(template);
+
+  // Night-side fill: Santa flies Christmas Eve, so the team needs its own rig.
+  const ambient = new THREE.AmbientLight(0xfff4e8, 1.15);
+  const hemi = new THREE.HemisphereLight(0xfff1d0, 0x1b2433, 0.95);
+  const key = new THREE.DirectionalLight(0xffffff, 1.85);
+  key.position.set(0.6, 1.4, 1.1);
+  const fill = new THREE.DirectionalLight(0xb9d4ff, 0.55);
+  fill.position.set(-1.1, 0.4, -0.6);
+  for (const light of [ambient, hemi, key, fill]) {
+    light.layers.set(SANTA_LIGHT_LAYER);
+    template.add(light);
+  }
+
+  const nose = findSantaNode(template, 'Rudolph | red nose') || findSantaNode(template, 'Rudolph | luminous red nose');
+  if (nose) {
+    nose.traverse((child) => {
+      const mats = child.material ? (Array.isArray(child.material) ? child.material : [child.material]) : [];
+      for (const mat of mats) {
+        if (mat.emissive) {
+          mat.emissive.setRGB(1, 0.05, 0.02);
+          mat.emissiveIntensity = Math.max(mat.emissiveIntensity || 1, 2.4);
+        }
+      }
+    });
+    const glow = new THREE.PointLight(0xff2a1a, 1.6, 0.55, 2);
+    glow.layers.set(SANTA_LIGHT_LAYER);
+    nose.add(glow);
+    const halo = new THREE.Mesh(
+      new THREE.SphereGeometry(0.035, 12, 10),
+      new THREE.MeshBasicMaterial({
+        color: 0xff3030,
+        transparent: true,
+        opacity: 0.38,
+        depthWrite: false,
+      }),
+    );
+    halo.layers.enable(SANTA_LIGHT_LAYER);
+    halo.position.set(0.02, 0, 0);
+    nose.add(halo);
+  }
+
+  template.updateMatrixWorld(true);
+  const fitted = new THREE.Box3().setFromObject(template);
+  const fittedSize = new THREE.Vector3();
+  fitted.getSize(fittedSize);
+  const fittedMax = Math.max(fittedSize.x, fittedSize.y, fittedSize.z) || 1;
+  if (Math.abs(fittedMax - 1) > 1e-4) {
+    template.scale.multiplyScalar(1 / fittedMax);
+  }
+
+  return template;
+}
+
+/**
+ * Resolves to a normalized GLB template, or null on any failure. Callers keep
+ * the procedural stand-in when this returns null. The rejection is cached as
+ * null for the rest of the session; a reload retries.
+ */
+export function loadSantaTemplate() {
+  if (santaGlbPromise) return santaGlbPromise;
+  santaGlbPromise = (async () => {
+    try {
+      const [{ GLTFLoader }, { MeshoptDecoder }] = await Promise.all([
+        import('three/addons/loaders/GLTFLoader.js'),
+        import('three/addons/libs/meshopt_decoder.module.js'),
+      ]);
+      const loader = new GLTFLoader();
+      loader.setMeshoptDecoder(MeshoptDecoder);
+      const gltf = await loader.loadAsync(SANTA_MODEL_URL);
+      const root = gltf.scene || gltf.scenes?.[0];
+      if (!root) return null;
+      return prepareSantaTemplate(root);
+    } catch (e) {
+      console.warn('[Globe3D] Santa GLB unavailable, using procedural sleigh:', e?.message || e);
+      return null;
+    }
+  })();
+  return santaGlbPromise;
+}
+
+/** Test hook: forget a cached GLB load so a later test can retry. */
+export function _resetSantaModelCache() {
+  santaGlbPromise = null;
 }
