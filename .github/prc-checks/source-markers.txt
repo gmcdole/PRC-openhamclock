@@ -12,3 +12,5 @@ src/components/WorldMap.jsx	storedSettings.mapProjection || 'globe3d'	globe is t
 src/components/Globe3D.jsx	kickIdleTimer(userMovedRef.current ? AUTOROTATE_IDLE_MS : 0)	globe spins on first load
 server/routes/config-routes.js	const tz = process.env.TZ || '';	visitor local time zone
 src/components/DonateButton.jsx	https://radioclub.store/	club store link (not upstream merch)
+src/components/PwaInstallBanner.jsx	return null; // PRC: no install popup	upstream install popup stays off
+src/pwa/installPrompt.js	e.preventDefault();	browser's own install prompt stays suppressed
